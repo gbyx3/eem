@@ -636,7 +636,7 @@ _em_oc_active() {
 
 _em_oc_port_available() {
   local _em_port=$1 _em_allow_pid=${2-} _em_listeners _em_line _em_status
-  if type -P ss >/dev/null; then
+  if builtin type -P ss >/dev/null; then
     _em_listeners=$(command ss -H -ltnp "sport = :$_em_port" 2>/dev/null) || return 2
     [[ -z $_em_listeners ]] && return 0
     [[ -n $_em_allow_pid ]] || return 1
@@ -645,7 +645,7 @@ _em_oc_port_available() {
       _em_line=${_em_line//"pid=$_em_allow_pid,"/}
       [[ $_em_line != *pid=* ]] || return 1
     done <<< "$_em_listeners"
-  elif type -P lsof >/dev/null; then
+  elif builtin type -P lsof >/dev/null; then
     if _em_listeners=$(command lsof -nP -a "-iTCP:$_em_port" -sTCP:LISTEN -Fp 2>&1); then
       [[ -n $_em_allow_pid && $_em_listeners == "p$_em_allow_pid" ]]
     else
@@ -730,7 +730,9 @@ _em_oc_run() {
     printf 'Configure the OpenCode address, port, and password first.\n' >&2
     return 1
   fi
-  _em_exe=$(type -P opencode) || { printf 'OpenCode is not on PATH.\n' >&2; return 1; }
+  # Resolve an executable, regardless of shell aliases or functions named type.
+  _em_exe=$(builtin type -P opencode) ||
+    { printf "No OpenCode executable found on this shell's PATH.\n" >&2; return 1; }
   if [[ -n $_em_old_pid && $OC_PORT == "${_EM_OC_PORT-}" ]]; then
     _em_oc_check_port "$OC_PORT" "$_em_old_pid" || return 1
   else

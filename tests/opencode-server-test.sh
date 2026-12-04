@@ -196,4 +196,31 @@ for log in "$test_dir"/eem-opencode.*; do
   check test "$(stat -c '%a' "$log" 2>/dev/null || stat -f '%Lp' "$log")" = 600
   reject grep -Eq 'raw process output|test-only-' "$log"
 done
+
+# Interactive startup files can shadow `type`. Simulate a wrapper that works
+# at the prompt but refuses to run in a command substitution.
+cat > "$test_dir/probe.bash" <<'PROBE'
+export PATH="$TMPDIR:$PROBE_PATH:"
+type() { [[ $BASH_SUBSHELL == 0 ]] && builtin type "$@"; }
+type -P opencode >/dev/null || exit 1
+[[ $(builtin type -P opencode) == "$TMPDIR/opencode" ]] || exit 1
+OC_HOST=127.0.0.1 OC_PORT=12345 OPENCODE_PASSWORD="test-only-$RANDOM"
+source "$PROBE_SOURCE" <<'MENU'
+6
+2
+
+b
+e
+MENU
+[[ ${_EM_OC_PID-} =~ ^[0-9]+$ ]] || exit 1
+wait "$_EM_OC_PID"
+exit
+PROBE
+sed 's/^exec sleep 30$/exit 0/' "$test_dir/opencode" > "$test_dir/immediate"
+cp -- "$test_dir/immediate" "$test_dir/opencode"
+check env -i HOME="$test_dir" TMPDIR="$test_dir" TERM=dumb PATH="$PATH" \
+  PROBE_PATH="$PATH" PROBE_SOURCE="$ROOT/env-manager.sh" \
+  "$BASH" --noprofile --rcfile "$test_dir/probe.bash" -i </dev/null > "$test_dir/probe-output" 2>&1
+check wait_for_stub 4
+check grep -Fq 'OpenCode child PID:' "$test_dir/probe-output"
 printf 'OpenCode server tests passed.\n'
