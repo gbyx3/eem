@@ -6,13 +6,15 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 unset OC_HOST OC_PORT OPENCODE_PASSWORD
 source "$ROOT/env-manager.sh" <<< 'E'
 test_dir=$(mktemp -d) || exit 1
-trap '_em_oc_active && kill "$_EM_OC_PID" 2>/dev/null || :; rm -rf -- "$test_dir"' EXIT
+trap '_em_oc_active && kill -KILL "$_EM_OC_PID" 2>/dev/null || :;
+      [[ -z ${other_pid-} ]] || kill "$other_pid" 2>/dev/null || :;
+      rm -rf -- "$test_dir"' EXIT
 export TMPDIR=$test_dir
 export PATH=$test_dir:$PATH
 
 check() {
   if ! "$@"; then
-    printf 'FAIL: %s\n' "$1" >&2
+    printf 'FAIL at line %s: %s\n' "${BASH_LINENO[0]}" "$1" >&2
     exit 1
   fi
 }
@@ -70,6 +72,10 @@ cat > "$test_dir/opencode" <<'STUB'
 [[ $* == 'serve --hostname 127.0.0.1 --port 12345' && -n ${OPENCODE_PASSWORD-} ]] || exit 1
 printf '%s\n' 'stub event' >> "$TMPDIR/started"
 printf 'raw process output must not be logged\n'
+if [[ ${TEST_IGNORE_TERM-} == yes ]]; then
+  trap '' TERM
+  printf 'signals ready\n' > "$TMPDIR/signals"
+fi
 exec sleep 30
 STUB
 chmod +x "$test_dir"/{ip,tailscale,ss,opencode} || exit 1
@@ -81,6 +87,10 @@ reject _em_oc_run start
 reject _em_oc_ipv4 256.0.0.1
 reject _em_oc_valid_port 65536
 reject _em_oc_valid_port 0123
+
+_em_oc_screen > "$test_dir/lamp"
+check grep -Fxq '[Not configured]' "$test_dir/lamp"
+reject grep -Fq -- $'\033[' "$test_dir/lamp"
 
 # Drive the actual submenu using a generated dummy value, never a stored secret.
 dummy="test-only-$RANDOM"
@@ -99,6 +109,9 @@ check test "$OC_PORT" = 12345
 check test "$OPENCODE_PASSWORD" = "$dummy"
 check grep -q 'OPENCODE_PASSWORD=\*\*\*\*\*\*\*\*' <<< "$(_em_list)"
 reject grep -Fq -- "$dummy" "$test_dir/menu"
+NO_COLOR= _em_oc_screen > "$test_dir/lamp"
+check grep -Fxq '[Stopped] 127.0.0.1:12345' "$test_dir/lamp"
+reject grep -Fq -- "$dummy" "$test_dir/lamp"
 
 export TEST_LISTEN_MODE=busy
 reject _em_oc_run start
@@ -109,6 +122,9 @@ check _em_oc_run start
 first_pid=$_EM_OC_PID
 check _em_oc_active
 check wait_for_stub 1
+_em_oc_screen > "$test_dir/lamp"
+check grep -Fxq '[Running] 127.0.0.1:12345' "$test_dir/lamp"
+reject grep -Fq -- "$dummy" "$test_dir/lamp"
 reject _em_oc_run start
 export TEST_LISTEN_MODE=busy
 reject _em_oc_run restart
@@ -119,6 +135,63 @@ check _em_oc_run restart
 check _em_oc_active
 check wait_for_stub 2
 reject kill -0 "$first_pid"
+second_pid=$_EM_OC_PID
+second_log=$_EM_OC_LOG
+env_manager > "$test_dir/stop" <<'EOF'
+6
+4
+
+b
+e
+EOF
+reject kill -0 "$second_pid"
+check test -z "${_EM_OC_PID-}"
+check grep -Fq "Stopped child PID $second_pid" "$second_log"
+check grep -Fq '[Stopped] 127.0.0.1:12345' "$test_dir/stop"
+reject _em_oc_stop
+
+# Test the renderer with a simulated colour-capable terminal.
+(
+  _EM_UI_ACTIVE=1
+  _em_oc_use_colour() { [[ ! -v NO_COLOR ]]; }
+  unset NO_COLOR
+  _em_oc_screen > "$test_dir/lamp"
+  check grep -Fq -- $'\033[31m●\033[0m Stopped' "$test_dir/lamp"
+  unset OPENCODE_PASSWORD
+  _em_oc_screen > "$test_dir/lamp"
+  check grep -Fq -- $'\033[33m●\033[0m Not configured' "$test_dir/lamp"
+  _em_oc_active() { return 0; }
+  _EM_OC_HOST=127.0.0.1 _EM_OC_PORT=12345
+  _em_oc_screen > "$test_dir/lamp"
+  check grep -Fq -- $'\033[32m●\033[0m Running 127.0.0.1:12345' "$test_dir/lamp"
+  NO_COLOR= _em_oc_screen > "$test_dir/lamp"
+  check grep -Fq -- '[Running] 127.0.0.1:12345' "$test_dir/lamp"
+  reject grep -Fq -- $'\033[32m' "$test_dir/lamp"
+) || exit 1
+
+unset TEST_LISTEN_MODE TEST_LISTEN_PID
+export TEST_IGNORE_TERM=yes
+check _em_oc_run start
+check wait_for_stub 3
+killed_pid=$_EM_OC_PID
+killed_log=$_EM_OC_LOG
+for ((attempt=0; attempt<50; attempt++)); do
+  [[ -f $test_dir/signals ]] && break
+  sleep 0.1
+done
+check test -f "$test_dir/signals"
+sleep 30 </dev/null >/dev/null 2>&1 &
+other_pid=$!
+check _em_oc_stop > "$test_dir/stop"
+check kill -0 "$other_pid"
+kill "$other_pid"
+wait "$other_pid" 2>/dev/null || :
+unset other_pid
+reject kill -0 "$killed_pid"
+check test -z "${_EM_OC_PID-}"
+check grep -Fq 'sending SIGKILL' "$test_dir/stop"
+check grep -Fq "Sending SIGKILL to child PID $killed_pid" "$killed_log"
+
 for log in "$test_dir"/eem-opencode.*; do
   check test "$(stat -c '%a' "$log" 2>/dev/null || stat -f '%Lp' "$log")" = 600
   reject grep -Eq 'raw process output|test-only-' "$log"

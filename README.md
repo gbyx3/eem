@@ -67,6 +67,16 @@ before stopping the child tracked by this shell. It starts with the current
 exported variables. Changes in the menu do not update a running process.
 Use a different port in each shell if you run multiple servers.
 
+**Stop server** sends SIGTERM only to the OpenCode child tracked by this shell.
+If the child is still alive after five seconds, the menu reports that it is
+sending SIGKILL. Restart uses the same stop procedure.
+
+The submenu shows green for **Running**, yellow for **Not configured**, and red
+for **Stopped**. It shows the running or configured address and port, but never
+the password. Set `NO_COLOR` for plain labels. Non-terminal output also uses
+plain labels. **Running** means the tracked child is alive, not that it is
+ready to accept connections.
+
 The menu reports the path of a mode-`600` launcher log. The log does not capture
 OpenCode output, which can include its password. The launcher reports the
 child PID, not readiness. Use the same shell to restart it. Do not rely on EEM

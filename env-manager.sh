@@ -106,8 +106,13 @@ _em_screen() {
   local _em_title=$1 _em_block _em_line _em_segment _em_cols _em_rows _em_top
   local _em_frame_width _em_inner_width _em_i _em_content_height
   local _em_logo_height=0 _em_logo_left _em_border _em_padding
+  local _em_lamp='' _em_cell
   local -a _em_raw_lines=() _em_lines=()
   shift
+  if [[ ${1-} == --lamp ]]; then
+    case $2 in 31|32|33) _em_lamp=$2 ;; esac
+    shift 2
+  fi
 
   for _em_block in "$@"; do
     while IFS= read -r _em_line; do
@@ -166,8 +171,13 @@ _em_screen() {
   printf '%*s+%s+\n' "$_EM_UI_LEFT" '' "$_em_border"
   printf '%*s|%*s|\n' "$_EM_UI_LEFT" '' "$((_em_frame_width - 2))" ''
   for _em_line in "${_em_lines[@]}"; do
-    printf '%*s|%*s%-*s%*s|\n' \
-      "$_EM_UI_LEFT" '' "$_em_padding" '' "$_em_inner_width" "$_em_line" "$_em_padding" ''
+    printf -v _em_cell '%-*s' "$_em_inner_width" "$_em_line"
+    if [[ -n $_em_lamp && $_em_cell == '*'* ]]; then
+      # Colour only the trusted marker, after sanitizing and padding the text.
+      printf -v _em_cell '\033[%sm●\033[0m%s' "$_em_lamp" "${_em_cell:1}"
+    fi
+    printf '%*s|%*s%s%*s|\n' \
+      "$_EM_UI_LEFT" '' "$_em_padding" '' "$_em_cell" "$_em_padding" ''
   done
   printf '%*s|%*s|\n' "$_EM_UI_LEFT" '' "$((_em_frame_width - 2))" ''
   printf '%*s+%s+\n' "$_EM_UI_LEFT" '' "$_em_border"
@@ -662,8 +672,53 @@ _em_oc_check_port() {
   fi
 }
 
+_em_oc_new_log() {
+  (umask 077; mktemp "${TMPDIR:-/tmp}/eem-opencode.XXXXXXXX")
+}
+
+_em_oc_stop() {
+  local _em_pid _em_log _em_attempt _em_phase
+  _em_oc_active || { printf 'This shell has no running OpenCode child.\n'; return 1; }
+  _em_pid=$_EM_OC_PID
+  _em_log=${_EM_OC_LOG-}
+  if [[ -z $_em_log || ! -O $_em_log || ! -f $_em_log || -L $_em_log ||
+        $(command stat -c '%a:%h' "$_em_log" 2>/dev/null ||
+          command stat -f '%Lp:%l' "$_em_log" 2>/dev/null) != 600:1 ]]; then
+    _em_log=$(_em_oc_new_log) || { printf 'Cannot create private launcher log.\n' >&2; return 1; }
+  fi
+  printf 'Stop requested for child PID %s\n' "$_em_pid" >> "$_em_log" || return 1
+  for _em_phase in TERM KILL; do
+    _em_oc_active || break
+    if [[ $_em_phase == KILL ]]; then
+      printf 'Child PID %s did not exit after SIGTERM; sending SIGKILL.\n' "$_em_pid"
+      printf 'Sending SIGKILL to child PID %s\n' "$_em_pid" >> "$_em_log" || return 1
+    fi
+    if ! kill -s "$_em_phase" "$_em_pid" 2>/dev/null && _em_oc_active; then
+      printf 'Cannot send SIG%s to the tracked child.\n' "$_em_phase" >&2
+      return 1
+    fi
+    for ((_em_attempt=0; _em_attempt<50; _em_attempt++)); do
+      _em_oc_active || break
+      sleep 0.1
+    done
+  done
+  if _em_oc_active; then
+    printf 'The tracked child is still alive after SIGKILL.\n' >&2
+    return 1
+  fi
+  wait "$_em_pid" 2>/dev/null || :
+  unset _EM_OC_PID _EM_OC_OWNER _EM_OC_HOST _EM_OC_PORT _EM_OC_LOG
+  printf 'Stopped child PID %s\n' "$_em_pid" >> "$_em_log" || return 1
+  printf 'Stopped OpenCode child PID %s. Launcher log: %s\n' "$_em_pid" "$_em_log"
+}
+
+_em_oc_configured() {
+  _em_oc_ipv4 "${OC_HOST-}" && _em_oc_valid_port "${OC_PORT-}" &&
+    [[ -n ${OPENCODE_PASSWORD-} ]]
+}
+
 _em_oc_run() {
-  local _em_mode=$1 _em_exe _em_log _em_attempt _em_old_pid=
+  local _em_mode=$1 _em_exe _em_log _em_old_pid=
   if _em_oc_active; then
     if [[ $_em_mode == start ]]; then
       printf 'This shell already has a running OpenCode child. Use Restart.\n' >&2
@@ -671,8 +726,7 @@ _em_oc_run() {
     fi
     _em_old_pid=$_EM_OC_PID
   fi
-  if ! _em_oc_ipv4 "${OC_HOST-}" || ! _em_oc_valid_port "${OC_PORT-}" ||
-     [[ -z ${OPENCODE_PASSWORD-} ]]; then
+  if ! _em_oc_configured; then
     printf 'Configure the OpenCode address, port, and password first.\n' >&2
     return 1
   fi
@@ -682,34 +736,54 @@ _em_oc_run() {
   else
     _em_oc_check_port "$OC_PORT" || return 1
   fi
-  _em_log=$(umask 077; mktemp "${TMPDIR:-/tmp}/eem-opencode.XXXXXXXX") ||
+  _em_log=$(_em_oc_new_log) ||
     { printf 'Cannot create private launcher log.\n' >&2; return 1; }
   printf '%s requested (port %s)\n' "$_em_mode" "$OC_PORT" > "$_em_log" || return 1
 
-  if [[ -n $_em_old_pid ]]; then
-    if _em_oc_active && ! kill "$_em_old_pid" 2>/dev/null && _em_oc_active; then
-      printf 'Cannot stop the tracked OpenCode child.\n' >&2
-      return 1
-    fi
-    for ((_em_attempt=0; _em_attempt<50; _em_attempt++)); do
-      _em_oc_active || break
-      sleep 0.1
-    done
-    if _em_oc_active; then
-      printf 'The tracked child did not exit; no new process was started.\n' >&2
-      return 1
-    fi
-    wait "$_em_old_pid" 2>/dev/null || :
+  if [[ -n $_em_old_pid ]] && _em_oc_active; then
+    _em_oc_stop || return 1
     _em_oc_check_port "$OC_PORT" || return 1
   fi
   # OpenCode can print the password at startup. Never capture its output.
-  OPENCODE_PASSWORD=$OPENCODE_PASSWORD "$_em_exe" serve --hostname "$OC_HOST" \
-    --port "$OC_PORT" </dev/null >/dev/null 2>&1 &
+  (
+    export OPENCODE_PASSWORD
+    exec "$_em_exe" serve --hostname "$OC_HOST" --port "$OC_PORT"
+  ) </dev/null >/dev/null 2>&1 &
   _EM_OC_PID=$!
   _EM_OC_OWNER=$BASHPID
+  _EM_OC_HOST=$OC_HOST
   _EM_OC_PORT=$OC_PORT
+  _EM_OC_LOG=$_em_log
   printf 'Started child PID %s (readiness not checked)\n' "$_EM_OC_PID" >> "$_em_log"
   printf 'OpenCode child PID: %s. Launcher log: %s\n' "$_EM_OC_PID" "$_em_log"
+}
+
+_em_oc_use_colour() {
+  (( _EM_UI_ACTIVE )) && [[ -t 1 && ! -v NO_COLOR && ${TERM-} != dumb ]]
+}
+
+_em_oc_screen() {
+  local _em_label _em_colour _em_endpoint=''
+  local -a _em_lamp=()
+  if _em_oc_active; then
+    _em_label=Running _em_colour=32
+    if _em_oc_ipv4 "${_EM_OC_HOST-}" && _em_oc_valid_port "${_EM_OC_PORT-}"; then
+      _em_endpoint=" $_EM_OC_HOST:$_EM_OC_PORT"
+    fi
+  elif _em_oc_configured; then
+    _em_label=Stopped _em_colour=31
+    _em_endpoint=" $OC_HOST:$OC_PORT"
+  else
+    _em_label='Not configured' _em_colour=33
+  fi
+  if _em_oc_use_colour; then
+    _em_lamp=(--lamp "$_em_colour")
+    _em_label="* $_em_label"
+  else
+    _em_label="[$_em_label]"
+  fi
+  _em_screen 'Manage OpenCode server' "${_em_lamp[@]}" "$_em_label$_em_endpoint" '' \
+    '1. Configure server' '2. Start server' '3. Restart server' '4. Stop server' '' 'B. Back' ''
 }
 
 _em_oc_menu() {
@@ -718,13 +792,13 @@ _em_oc_menu() {
   [[ $- == *x* ]] && _em_trace=1
   set +x
   while (( !_EM_UI_INTERRUPTED )); do
-    _em_screen 'Manage OpenCode server' \
-      '1. Configure server' '2. Start server' '3. Restart server' '' 'B. Back' ''
+    _em_oc_screen
     _em_read _em_choice 'Choose an option: ' || break
     case $_em_choice in
       1) _em_oc_config || : ;;
       2) _em_oc_run start || : ;;
       3) _em_oc_run restart || : ;;
+      4) _em_oc_stop || : ;;
       [bB]) break ;;
       *) continue ;;
     esac
