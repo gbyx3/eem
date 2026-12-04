@@ -557,6 +557,183 @@ _em_launch() {
   return "$_em_status"
 }
 
+_em_oc_ipv4() {
+  local _em_octet
+  local -a _em_octets
+  [[ $1 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+  IFS=. read -r -a _em_octets <<< "$1"
+  for _em_octet in "${_em_octets[@]}"; do
+    [[ $_em_octet == 0 || $_em_octet != 0* ]] && (( 10#$_em_octet <= 255 )) || return 1
+  done
+}
+
+_em_oc_default_host() {
+  local _em_ip _em_line _em_candidate
+  if _em_ip=$(command ip -o -4 addr show dev tailscale0 2>/dev/null); then
+    while IFS= read -r _em_line; do
+      if [[ $_em_line =~ [[:space:]]inet[[:space:]]([^/]+)/ ]]; then
+        _em_candidate=${BASH_REMATCH[1]}
+        if _em_oc_ipv4 "$_em_candidate"; then
+          printf '%s\n' "$_em_candidate"
+          return
+        fi
+      fi
+    done <<< "$_em_ip"
+  fi
+  if _em_ip=$(command tailscale ip -4 2>/dev/null) && _em_oc_ipv4 "$_em_ip"; then
+    printf '%s\n' "$_em_ip"
+  else
+    printf '0.0.0.0\n'
+  fi
+}
+
+_em_oc_valid_port() {
+  [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$1 <= 65535 ))
+}
+
+_em_oc_config() {
+  local _em_host _em_port _em_password _em_default _em_key IFS=
+  _em_default=$(_em_oc_default_host)
+  _em_screen 'Configure OpenCode server' \
+    '0.0.0.0 listens on all IPv4 interfaces. Check your firewall before use.' ''
+  _em_read _em_host "Listener IPv4 address [$_em_default]: " || return 1
+  _em_host=${_em_host:-$_em_default}
+  _em_oc_ipv4 "$_em_host" || { printf 'Enter a valid IPv4 address.\n' >&2; return 1; }
+  _em_read _em_port 'Listener port: ' || return 1
+  _em_oc_valid_port "$_em_port" || { printf 'Enter a port from 1 to 65535.\n' >&2; return 1; }
+  for _em_key in OC_HOST OC_PORT OPENCODE_PASSWORD; do
+    if [[ -v _EM_APP[$_em_key] && ${_EM_APP[$_em_key]} != OpenCode ]]; then
+      printf '%s is managed by another application.\n' "$_em_key" >&2
+      return 1
+    fi
+    _em_safe_attributes "$_em_key" || return 1
+  done
+  _em_read _em_password 'OpenCode password: ' 1 || return 1
+  printf '\n'
+  [[ -n $_em_password ]] || { printf 'A password is required.\n' >&2; return 1; }
+  em_set OpenCode OC_HOST "$_em_host" 0 &&
+    em_set OpenCode OC_PORT "$_em_port" 0 &&
+    em_set OpenCode OPENCODE_PASSWORD "$_em_password" 1
+}
+
+_em_oc_active() {
+  local _em_jobs
+  [[ ${_EM_OC_OWNER-} == "$BASHPID" && ${_EM_OC_PID-} =~ ^[1-9][0-9]*$ ]] || return 1
+  _em_jobs=$(jobs -p)
+  [[ $'\n'$_em_jobs$'\n' == *$'\n'"$_EM_OC_PID"$'\n'* ]] &&
+    kill -0 "$_EM_OC_PID" 2>/dev/null
+}
+
+_em_oc_port_available() {
+  local _em_port=$1 _em_allow_pid=${2-} _em_listeners _em_line _em_status
+  if type -P ss >/dev/null; then
+    _em_listeners=$(command ss -H -ltnp "sport = :$_em_port" 2>/dev/null) || return 2
+    [[ -z $_em_listeners ]] && return 0
+    [[ -n $_em_allow_pid ]] || return 1
+    while IFS= read -r _em_line; do
+      [[ $_em_line == *"pid=$_em_allow_pid,"* ]] || return 1
+      _em_line=${_em_line//"pid=$_em_allow_pid,"/}
+      [[ $_em_line != *pid=* ]] || return 1
+    done <<< "$_em_listeners"
+  elif type -P lsof >/dev/null; then
+    if _em_listeners=$(command lsof -nP -a "-iTCP:$_em_port" -sTCP:LISTEN -Fp 2>&1); then
+      [[ -n $_em_allow_pid && $_em_listeners == "p$_em_allow_pid" ]]
+    else
+      _em_status=$?
+      [[ $_em_status == 1 && -z $_em_listeners ]] || return 2
+    fi
+  else
+    return 2
+  fi
+}
+
+_em_oc_check_port() {
+  local _em_status
+  if _em_oc_port_available "$@"; then
+    return 0
+  else
+    _em_status=$?
+    if (( _em_status == 1 )); then
+      printf 'TCP port %s already has a listener.\n' "$1" >&2
+    else
+      printf 'Cannot inspect TCP listeners; check ss or lsof.\n' >&2
+    fi
+    return 1
+  fi
+}
+
+_em_oc_run() {
+  local _em_mode=$1 _em_exe _em_log _em_attempt _em_old_pid=
+  if _em_oc_active; then
+    if [[ $_em_mode == start ]]; then
+      printf 'This shell already has a running OpenCode child. Use Restart.\n' >&2
+      return 1
+    fi
+    _em_old_pid=$_EM_OC_PID
+  fi
+  if ! _em_oc_ipv4 "${OC_HOST-}" || ! _em_oc_valid_port "${OC_PORT-}" ||
+     [[ -z ${OPENCODE_PASSWORD-} ]]; then
+    printf 'Configure the OpenCode address, port, and password first.\n' >&2
+    return 1
+  fi
+  _em_exe=$(type -P opencode) || { printf 'OpenCode is not on PATH.\n' >&2; return 1; }
+  if [[ -n $_em_old_pid && $OC_PORT == "${_EM_OC_PORT-}" ]]; then
+    _em_oc_check_port "$OC_PORT" "$_em_old_pid" || return 1
+  else
+    _em_oc_check_port "$OC_PORT" || return 1
+  fi
+  _em_log=$(umask 077; mktemp "${TMPDIR:-/tmp}/eem-opencode.XXXXXXXX") ||
+    { printf 'Cannot create private launcher log.\n' >&2; return 1; }
+  printf '%s requested (port %s)\n' "$_em_mode" "$OC_PORT" > "$_em_log" || return 1
+
+  if [[ -n $_em_old_pid ]]; then
+    if _em_oc_active && ! kill "$_em_old_pid" 2>/dev/null && _em_oc_active; then
+      printf 'Cannot stop the tracked OpenCode child.\n' >&2
+      return 1
+    fi
+    for ((_em_attempt=0; _em_attempt<50; _em_attempt++)); do
+      _em_oc_active || break
+      sleep 0.1
+    done
+    if _em_oc_active; then
+      printf 'The tracked child did not exit; no new process was started.\n' >&2
+      return 1
+    fi
+    wait "$_em_old_pid" 2>/dev/null || :
+    _em_oc_check_port "$OC_PORT" || return 1
+  fi
+  # OpenCode can print the password at startup. Never capture its output.
+  OPENCODE_PASSWORD=$OPENCODE_PASSWORD "$_em_exe" serve --hostname "$OC_HOST" \
+    --port "$OC_PORT" </dev/null >/dev/null 2>&1 &
+  _EM_OC_PID=$!
+  _EM_OC_OWNER=$BASHPID
+  _EM_OC_PORT=$OC_PORT
+  printf 'Started child PID %s (readiness not checked)\n' "$_EM_OC_PID" >> "$_em_log"
+  printf 'OpenCode child PID: %s. Launcher log: %s\n' "$_EM_OC_PID" "$_em_log"
+}
+
+_em_oc_menu() {
+  local _em_choice _em_trace=0
+  # Keep secret assignments and expansions out of xtrace in this submenu.
+  [[ $- == *x* ]] && _em_trace=1
+  set +x
+  while (( !_EM_UI_INTERRUPTED )); do
+    _em_screen 'Manage OpenCode server' \
+      '1. Configure server' '2. Start server' '3. Restart server' '' 'B. Back' ''
+    _em_read _em_choice 'Choose an option: ' || break
+    case $_em_choice in
+      1) _em_oc_config || : ;;
+      2) _em_oc_run start || : ;;
+      3) _em_oc_run restart || : ;;
+      [bB]) break ;;
+      *) continue ;;
+    esac
+    _em_read _em_choice 'Press Enter to return to the server menu...' || break
+  done
+  (( _em_trace )) && set -x
+  return 0
+}
+
 env_manager() {
   local _em_choice _em_listing
   _em_ui_start
@@ -568,6 +745,7 @@ env_manager() {
       '' \
       '4. Launch OpenCode' \
       '5. Launch Grok' \
+      '6. Manage OpenCode server' \
       '' 'E. Exit menu' ''
     _em_read _em_choice 'Choose an option: ' || break
     case $_em_choice in
@@ -580,6 +758,7 @@ env_manager() {
       3) _em_delete_menu ;;
       4) _em_launch opencode ;;
       5) _em_launch grok ;;
+      6) _em_oc_menu ;;
       [eE]) break ;;
       *) ;;
     esac
