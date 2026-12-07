@@ -70,6 +70,7 @@ STUB
 cat > "$test_dir/opencode" <<'STUB'
 #!/usr/bin/env bash
 [[ $* == 'serve --hostname 127.0.0.1 --port 12345' && -n ${OPENCODE_PASSWORD-} ]] || exit 1
+printf '%s\n' "$PWD" "${REX_ENVIRONMENT-}" "$PATH" > "$TMPDIR/server-context"
 printf '%s\n' 'stub event' >> "$TMPDIR/started"
 printf 'raw process output must not be logged\n'
 if [[ ${TEST_IGNORE_TERM-} == yes ]]; then
@@ -196,4 +197,38 @@ for log in "$test_dir"/eem-opencode.*; do
   check test "$(stat -c '%a' "$log" 2>/dev/null || stat -f '%Lp' "$log")" = 600
   reject grep -Eq 'raw process output|test-only-' "$log"
 done
+
+unset TEST_IGNORE_TERM
+mkdir -- "$test_dir/project with spaces" || exit 1
+original_pwd=$PWD
+original_path=$PATH
+HOME=$test_dir env_manager > "$test_dir/context-menu" <<'EOF'
+6
+5
+Development Label
+~/project with spaces
+
+b
+e
+EOF
+check test "$REX_ENVIRONMENT" = 'Development Label'
+check test "$OPENCODE_PATH" = '~/project with spaces'
+check grep -Fxq 'REX_ENVIRONMENT: Development Label' "$test_dir/context-menu"
+check grep -Fxq 'PATH (working directory): ~/project with spaces' "$test_dir/context-menu"
+reject grep -Fq -- "$dummy" "$test_dir/context-menu"
+OPENCODE_PATH="$test_dir/missing" _em_oc_run start > "$test_dir/context-error" 2>&1 && exit 1
+check grep -Fq 'working directory does not exist or cannot be entered' "$test_dir/context-error"
+HOME=$test_dir _em_oc_run start || exit 1
+check wait_for_stub 4
+mapfile -t context < "$test_dir/server-context"
+check test "${context[0]}" = "$test_dir/project with spaces"
+check test "${context[1]}" = 'Development Label'
+check test "${context[2]}" = "$original_path"
+check test "$PWD" = "$original_pwd"
+check test "$PATH" = "$original_path"
+previous=$_EM_OC_PID
+OPENCODE_PATH="$test_dir/missing" _em_oc_run restart > "$test_dir/context-error" 2>&1 && exit 1
+check _em_oc_active
+check test "$_EM_OC_PID" = "$previous"
+check _em_oc_stop
 printf 'OpenCode server tests passed.\n'

@@ -67,6 +67,18 @@ before stopping the child tracked by this shell. It starts with the current
 exported variables. Changes in the menu do not update a running process.
 Use a different port in each shell if you run multiple servers.
 
+**Configure server context** sets two optional, session-local fields.
+`REX_ENVIRONMENT` is a non-secret label (for example, `Development`) exported
+to the server. **PATH (working directory)** is stored as `OPENCODE_PATH`.
+It accepts `~` and `~/` for the current user's home. EEM changes directory
+only in the server process; it does not change the pane directory or shell
+`PATH`. A blank working directory keeps the current directory. Start and
+Restart reject a working directory they cannot enter before stopping any child.
+
+If you keep server settings in OpenBao, use the optional record fields
+`rex_environment` and `opencode_path` alongside the existing settings. Enter
+them through **Configure server context**. EEM does not read or write OpenBao.
+
 **Stop server** sends SIGTERM only to the OpenCode child tracked by this shell.
 If the child is still alive after five seconds, the menu reports that it is
 sending SIGKILL. Restart uses the same stop procedure.

@@ -626,6 +626,40 @@ _em_oc_config() {
     em_set OpenCode OPENCODE_PASSWORD "$_em_password" 1
 }
 
+_em_oc_directory() {
+  local _em_dir=$1
+  case $_em_dir in
+    '~') _em_dir=${HOME:?} ;;
+    '~/'*) _em_dir=${HOME:?}/${_em_dir:2} ;;
+    /*) ;;
+    *) _em_dir=$PWD/$_em_dir ;;
+  esac
+  # Resolve in a subshell without changing the pane's working directory.
+  (builtin cd -- "$_em_dir" 2>/dev/null && printf '%s\n' "$PWD")
+}
+
+_em_oc_context() {
+  local _em_environment _em_path _em_key IFS=
+  for _em_key in REX_ENVIRONMENT OPENCODE_PATH; do
+    if [[ -v _EM_APP[$_em_key] && ${_EM_APP[$_em_key]} != OpenCode ]]; then
+      printf '%s is managed by another application.\n' "$_em_key" >&2
+      return 1
+    fi
+    _em_safe_attributes "$_em_key" || return 1
+  done
+  _em_screen 'Configure server context' \
+    'REX_ENVIRONMENT is a non-secret label. PATH is the working directory.' \
+    'Leave either field blank to clear it. A blank PATH uses the current directory.' ''
+  _em_read _em_environment 'REX_ENVIRONMENT: ' || return 1
+  _em_read _em_path 'PATH (working directory): ' || return 1
+  if [[ -n $_em_path ]] && ! _em_oc_directory "$_em_path" >/dev/null; then
+    printf 'OpenCode working directory does not exist or cannot be entered.\n' >&2
+    return 1
+  fi
+  em_set OpenCode REX_ENVIRONMENT "$_em_environment" 0 &&
+    em_set OpenCode OPENCODE_PATH "$_em_path" 0
+}
+
 _em_oc_active() {
   local _em_jobs
   [[ ${_EM_OC_OWNER-} == "$BASHPID" && ${_EM_OC_PID-} =~ ^[1-9][0-9]*$ ]] || return 1
@@ -718,7 +752,7 @@ _em_oc_configured() {
 }
 
 _em_oc_run() {
-  local _em_mode=$1 _em_exe _em_log _em_old_pid=
+  local _em_mode=$1 _em_exe _em_log _em_old_pid= _em_dir=
   if _em_oc_active; then
     if [[ $_em_mode == start ]]; then
       printf 'This shell already has a running OpenCode child. Use Restart.\n' >&2
@@ -731,6 +765,14 @@ _em_oc_run() {
     return 1
   fi
   _em_exe=$(type -P opencode) || { printf 'OpenCode is not on PATH.\n' >&2; return 1; }
+  if [[ -n ${OPENCODE_PATH-} ]]; then
+    _em_dir=$(_em_oc_directory "$OPENCODE_PATH") || {
+      printf 'OpenCode working directory does not exist or cannot be entered.\n' >&2
+      return 1
+    }
+    # Keep a binary found through a relative shell PATH entry valid after cd.
+    [[ $_em_exe == /* ]] || _em_exe=$PWD/$_em_exe
+  fi
   if [[ -n $_em_old_pid && $OC_PORT == "${_EM_OC_PORT-}" ]]; then
     _em_oc_check_port "$OC_PORT" "$_em_old_pid" || return 1
   else
@@ -746,7 +788,9 @@ _em_oc_run() {
   fi
   # OpenCode can print the password at startup. Never capture its output.
   (
+    [[ -z $_em_dir ]] || builtin cd -- "$_em_dir" || exit 1
     export OPENCODE_PASSWORD
+    [[ ! -v REX_ENVIRONMENT ]] || export REX_ENVIRONMENT
     exec "$_em_exe" serve --hostname "$OC_HOST" --port "$OC_PORT"
   ) </dev/null >/dev/null 2>&1 &
   _EM_OC_PID=$!
@@ -764,6 +808,7 @@ _em_oc_use_colour() {
 
 _em_oc_screen() {
   local _em_label _em_colour _em_endpoint=''
+  local _em_environment=${REX_ENVIRONMENT:-'(unset)'} _em_path=${OPENCODE_PATH:-'(current directory)'}
   local -a _em_lamp=()
   if _em_oc_active; then
     _em_label=Running _em_colour=32
@@ -782,8 +827,12 @@ _em_oc_screen() {
   else
     _em_label="[$_em_label]"
   fi
-  _em_screen 'Manage OpenCode server' "${_em_lamp[@]}" "$_em_label$_em_endpoint" '' \
-    '1. Configure server' '2. Start server' '3. Restart server' '4. Stop server' '' 'B. Back' ''
+  [[ ${_EM_SECRET[REX_ENVIRONMENT]-} == 1 ]] && _em_environment='********'
+  [[ ${_EM_SECRET[OPENCODE_PATH]-} == 1 ]] && _em_path='********'
+  _em_screen 'Manage OpenCode server' "${_em_lamp[@]}" "$_em_label$_em_endpoint" \
+    "REX_ENVIRONMENT: $_em_environment" "PATH (working directory): $_em_path" '' \
+    '1. Configure server' '2. Start server' '3. Restart server' '4. Stop server' \
+    '5. Configure server context' '' 'B. Back' ''
 }
 
 _em_oc_menu() {
@@ -799,6 +848,7 @@ _em_oc_menu() {
       2) _em_oc_run start || : ;;
       3) _em_oc_run restart || : ;;
       4) _em_oc_stop || : ;;
+      5) _em_oc_context || : ;;
       [bB]) break ;;
       *) continue ;;
     esac
